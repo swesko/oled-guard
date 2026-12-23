@@ -560,6 +560,9 @@ pub struct DetectedDisplay {
     pub adapter_luid_low: u32,
     pub adapter_luid_high: i32,
     pub target_id: u32,
+    /// Display-config *source* id. `ColorProfileAddDisplayAssociation` and
+    /// `ColorProfileRemoveDisplayAssociation` take this, not the target id.
+    pub source_id: u32,
     pub hdr_enabled: bool,
     pub hdr_supported: bool,
     pub current_hz: u32,
@@ -722,6 +725,7 @@ pub mod win_provision {
                 adapter_luid_low: adapter_id.LowPart,
                 adapter_luid_high: adapter_id.HighPart,
                 target_id,
+                source_id,
                 hdr_enabled,
                 hdr_supported,
                 current_hz,
@@ -828,7 +832,7 @@ pub mod win_provision {
                     &path,
                     SDR_PROFILE_FILENAME,
                     luid,
-                    disp.target_id,
+                    disp.source_id,
                     &disp.monitor_device_path,
                     ColorProfileSubtype::StandardDisplayColorMode,
                     fn_add,
@@ -852,7 +856,7 @@ pub mod win_provision {
                     &path,
                     HDR_PROFILE_FILENAME,
                     luid,
-                    disp.target_id,
+                    disp.source_id,
                     &disp.monitor_device_path,
                     ColorProfileSubtype::ExtendedDisplayColorMode,
                     fn_add,
@@ -871,7 +875,7 @@ pub mod win_provision {
         full_path: &PathBuf,
         filename: &str,
         adapter_luid: LUID,
-        target_id: u32,
+        source_id: u32,
         monitor_device_path: &str,
         subtype: ColorProfileSubtype,
         fn_add: Option<FnColorProfileAddDisplayAssociation>,
@@ -894,7 +898,7 @@ pub mod win_provision {
                     WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
                     name_w.as_ptr(),
                     adapter_luid,
-                    target_id,
+                    source_id,
                     1, // set_as_default = TRUE
                     if is_hdr { 1 } else { 0 },
                 )
@@ -920,7 +924,7 @@ pub mod win_provision {
         }
 
         Err(format!(
-            "Failed to associate color profile {filename} with display target #{target_id}"
+            "Failed to associate color profile {filename} with display source #{source_id}"
         ))
     }
 
@@ -950,7 +954,7 @@ pub mod win_provision {
                             WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
                             name_w.as_ptr(),
                             luid,
-                            disp.target_id,
+                            disp.source_id,
                             is_hdr,
                         )
                     };
