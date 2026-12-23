@@ -420,4 +420,23 @@ mod tests {
         st.manual_menu_cap_active = true;
         assert_eq!(st.desired_target_hz(240, &cfg), Some(120));
     }
+
+    #[test]
+    fn menu_cap_release_fires_once_when_watchlist_app_leaves() {
+        let mut st = StabilizerState::default();
+        assert!(!st.take_cap_release(), "nothing to release at start");
+
+        st.auto_watchlist_active = true; // e.g. discord.exe in front
+        assert!(!st.take_cap_release());
+        assert!(!st.take_cap_release(), "still active: no release");
+
+        st.auto_watchlist_active = false; // back to the desktop
+        assert!(st.take_cap_release(), "must release once so the old Hz is restored");
+        assert!(!st.take_cap_release(), "only once");
+
+        // With the desktop lock off, nothing else would restore the refresh rate
+        let mut cfg = AppConfig::default().stabilizer;
+        cfg.lock_max_hz_on_desktop = false;
+        assert_eq!(st.desired_target_hz(240, &cfg), None);
+    }
 }
