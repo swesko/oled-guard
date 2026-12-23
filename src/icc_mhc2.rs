@@ -47,6 +47,62 @@ pub enum SignalMode {
     HdrPq,
 }
 
+/// Prefix shared by every color profile file OLED Guard writes (used to find them again on revert).
+pub const PROFILE_FILE_PREFIX: &str = "oled-guard-mhc2-";
+
+/// Per-monitor profile file name, e.g. `oled-guard-mhc2-sdr-1a2b3c4d.icm`.
+/// Each display gets its own file so one monitor's profile never overwrites another's.
+/// `device_key` is the monitor device path (stable across reboots), or the GDI name as a fallback.
+pub fn profile_file_name(device_key: &str, hdr: bool) -> String {
+    // FNV-1a 32-bit: tiny, stable, no extra dependency
+    let mut h: u32 = 0x811c_9dc5;
+    for b in device_key.to_lowercase().bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    format!(
+        "{PROFILE_FILE_PREFIX}{}-{h:08x}.icm",
+        if hdr { "hdr" } else { "sdr" }
+    )
+}
+
+/// ST.2084 (PQ) EOTF: normalized code value 0..1 -> luminance in nits.
+pub fn pq_to_nits(e: f64) -> f64 {
+    const M1: f64 = 2610.0 / 16384.0;
+    const M2: f64 = 2523.0 / 4096.0 * 128.0;
+    const C1: f64 = 3424.0 / 4096.0;
+    const C2: f64 = 2413.0 / 4096.0 * 32.0;
+    const C3: f64 = 2392.0 / 4096.0 * 32.0;
+    let p = e.clamp(0.0, 1.0).powf(1.0 / M2);
+    let num = (p - C1).max(0.0);
+    let den = C2 - C3 * p;
+    10000.0 * (num / den).powf(1.0 / M1)
+}
+
+/// Converts Unix seconds to a UTC (year, month, day, hour, minute, second) for the ICC header.
+pub fn utc_from_unix(secs: u64) -> (u16, u16, u16, u16, u16, u16) {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // Howard Hinnant's civil_from_days
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    (
+        y as u16,
+        m as u16,
+        d as u16,
+        (rem / 3600) as u16,
+        (rem % 3600 / 60) as u16,
+        (rem % 60) as u16,
+    )
+}
+
 /// Generates the 1D calibration LUT in wire-format space [0.0, 1.0].
 ///
 /// Design properties:
@@ -415,13 +471,15 @@ pub fn generate_mhc2_icc_profile(
     profile.extend_from_slice(b"mntr"); // 12..16: Display device class
     profile.extend_from_slice(b"RGB "); // 16..20: Color space
     profile.extend_from_slice(b"XYZ "); // 20..24: PCS
-    // 24..36: Date/time (2026-12-23 00:00:00 UTC)
-    profile.extend_from_slice(&2026u16.to_be_bytes());
-    profile.extend_from_slice(&12u16.to_be_bytes());
-    profile.extend_from_slice(&23u16.to_be_bytes());
-    profile.extend_from_slice(&0u16.to_be_bytes());
-    profile.extend_from_slice(&0u16.to_be_bytes());
-    profile.extend_from_slice(&0u16.to_be_bytes());
+    // 24..36: Date/time of creation (UTC)
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (yy, mo, dd, hh, mi, ss) = utc_from_unix(now);
+    for v in [yy, mo, dd, hh, mi, ss] {
+        profile.extend_from_slice(&v.to_be_bytes());
+    }
     profile.extend_from_slice(b"acsp"); // 36..40: Magic 'acsp'
     profile.extend_from_slice(b"MSFT"); // 40..44: Primary platform
     profile.extend_from_slice(&0u32.to_be_bytes()); // 44..48: Flags
@@ -594,12 +652,21 @@ pub mod win_provision {
     };
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::UI::ColorSystem::{
-        InstallColorProfileW, WcsAssociateColorProfileWithDevice,
+        InstallColorProfileW, UninstallColorProfileW, WcsAssociateColorProfileWithDevice,
         WcsDisassociateColorProfileFromDevice, WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,
     };
 
-    const SDR_PROFILE_FILENAME: &str = "oled-guard-mhc2-sdr.icm";
-    const HDR_PROFILE_FILENAME: &str = "oled-guard-mhc2-hdr.icm";
+    /// File names used by v0.1.0 (one file shared by every monitor). Still removed on revert.
+    const LEGACY_SDR_PROFILE_FILENAME: &str = "oled-guard-mhc2-sdr.icm";
+    const LEGACY_HDR_PROFILE_FILENAME: &str = "oled-guard-mhc2-hdr.icm";
+
+    fn device_key(d: &DetectedDisplay) -> &str {
+        if d.monitor_device_path.is_empty() {
+            &d.gdi_device_name
+        } else {
+            &d.monitor_device_path
+        }
+    }
 
     #[repr(i32)]
     #[derive(Clone, Copy)]
@@ -824,13 +891,14 @@ pub mod win_provision {
                 let bytes =
                     generate_mhc2_icc_profile(&desc, &cfg.icc, &disp.metadata, SignalMode::Sdr);
                 validate_mhc2_icc_profile(&bytes)?;
-                let path = dir.join(SDR_PROFILE_FILENAME);
+                let sdr_name = profile_file_name(device_key(disp), false);
+                let path = dir.join(&sdr_name);
                 fs::write(&path, &bytes)
                     .map_err(|e| format!("Failed to write SDR profile: {e}"))?;
 
                 install_and_associate(
                     &path,
-                    SDR_PROFILE_FILENAME,
+                    &sdr_name,
                     luid,
                     disp.source_id,
                     &disp.monitor_device_path,
@@ -848,13 +916,14 @@ pub mod win_provision {
                 let bytes =
                     generate_mhc2_icc_profile(&desc, &cfg.icc, &disp.metadata, SignalMode::HdrPq);
                 validate_mhc2_icc_profile(&bytes)?;
-                let path = dir.join(HDR_PROFILE_FILENAME);
+                let hdr_name = profile_file_name(device_key(disp), true);
+                let path = dir.join(&hdr_name);
                 fs::write(&path, &bytes)
                     .map_err(|e| format!("Failed to write HDR profile: {e}"))?;
 
                 install_and_associate(
                     &path,
-                    HDR_PROFILE_FILENAME,
+                    &hdr_name,
                     luid,
                     disp.source_id,
                     &disp.monitor_device_path,
@@ -928,8 +997,11 @@ pub mod win_provision {
         ))
     }
 
+    /// Removes OLED Guard's color profiles: dissociates them from every active display (not only
+    /// the ones matching `monitor_filter`), then uninstalls every `oled-guard-mhc2-*.icm` it wrote,
+    /// so nothing is left behind in `spool\drivers\color`.
     pub fn remove_mhc2_profiles(cfg: &AppConfig) -> Result<Vec<String>, String> {
-        let displays = matching_displays(cfg);
+        let displays = enumerate_displays(cfg);
         let mscms = unsafe { LoadLibraryW(to_wide("mscms.dll").as_ptr()) };
         let fn_remove: Option<FnColorProfileRemoveDisplayAssociation> = if !mscms.is_null() {
             unsafe {
@@ -940,13 +1012,35 @@ pub mod win_provision {
             None
         };
 
+        // Every profile name we may have written: per-monitor names + the v0.1.0 shared names +
+        // anything still in our staging folder (monitors that are disconnected now).
+        let mut names: Vec<String> = vec![
+            LEGACY_SDR_PROFILE_FILENAME.to_string(),
+            LEGACY_HDR_PROFILE_FILENAME.to_string(),
+        ];
+        for d in &displays {
+            names.push(profile_file_name(device_key(d), false));
+            names.push(profile_file_name(device_key(d), true));
+        }
+        if let Ok(entries) = fs::read_dir(profile_staging_dir()) {
+            for e in entries.flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                if n.starts_with(PROFILE_FILE_PREFIX) && n.ends_with(".icm") {
+                    names.push(n);
+                }
+            }
+        }
+        names.sort();
+        names.dedup();
+
         let mut logs = Vec::new();
         for disp in &displays {
             let luid = LUID {
                 LowPart: disp.adapter_luid_low,
                 HighPart: disp.adapter_luid_high,
             };
-            for (fname, is_hdr) in [(SDR_PROFILE_FILENAME, 0), (HDR_PROFILE_FILENAME, 1)] {
+            for fname in &names {
+                let is_hdr = fname.contains("-hdr");
                 let name_w = to_wide(fname);
                 if let Some(rem) = fn_remove {
                     let _ = unsafe {
@@ -955,11 +1049,11 @@ pub mod win_provision {
                             name_w.as_ptr(),
                             luid,
                             disp.source_id,
-                            is_hdr,
+                            if is_hdr { 1 } else { 0 },
                         )
                     };
                 }
-                if is_hdr == 0 && !disp.monitor_device_path.is_empty() {
+                if !is_hdr && !disp.monitor_device_path.is_empty() {
                     let dev_w = to_wide(&disp.monitor_device_path);
                     let _ = unsafe {
                         WcsDisassociateColorProfileFromDevice(
@@ -975,6 +1069,19 @@ pub mod win_provision {
                 disp.friendly_name
             ));
         }
+
+        // Uninstall (and delete) the installed copies, then our staging copies.
+        let mut uninstalled = 0;
+        for fname in &names {
+            let name_w = to_wide(fname);
+            if unsafe { UninstallColorProfileW(std::ptr::null(), name_w.as_ptr(), 1) } != 0 {
+                uninstalled += 1;
+            }
+            let _ = fs::remove_file(profile_staging_dir().join(fname));
+        }
+        logs.push(format!(
+            "Uninstalled {uninstalled} OLED Guard profile file(s) from the Windows color store"
+        ));
         Ok(logs)
     }
 }
