@@ -35,11 +35,14 @@ pub mod win_tray {
         DispatchMessageW, GetCursorPos, GetMessageW, IDI_SHIELD, KillTimer, LoadIconW,
         MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostQuitMessage,
         RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY,
+        PostMessageW, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP,
+        WM_DESTROY,
         WM_DISPLAYCHANGE, WM_HOTKEY, WM_RBUTTONUP, WM_LBUTTONDBLCLK, WM_TIMER, WNDCLASSW,
     };
 
     const WM_TRAYICON: u32 = WM_APP + 42;
+    /// Deferred WM_DISPLAYCHANGE handling (see `tray_wnd_proc`).
+    const WM_APP_DISPLAY_CHANGED: u32 = WM_APP + 43;
     const HOTKEY_ID_MENU_CAP: i32 = 1001;
     const TIMER_ID_MAIN: usize = 1;
     const TIMER_ID_PULSE: usize = 2;
@@ -282,7 +285,8 @@ pub mod win_tray {
             WM_HOTKEY => {
                 if wparam as i32 == HOTKEY_ID_MENU_CAP {
                     RUNTIME.with(|cell| {
-                        if let Some(ref mut rt) = *cell.borrow_mut() {
+                        let Ok(mut borrow) = cell.try_borrow_mut() else { return };
+                        if let Some(ref mut rt) = *borrow {
                             rt.stabilizer.manual_menu_cap_active =
                                 !rt.stabilizer.manual_menu_cap_active;
                             if !rt.stabilizer.manual_menu_cap_active {
@@ -295,15 +299,32 @@ pub mod win_tray {
                 0
             }
             WM_DISPLAYCHANGE => {
+                // ChangeDisplaySettingsExW (called by the stabilizer while RUNTIME is already
+                // borrowed) sends WM_DISPLAYCHANGE to this window *synchronously*. Borrowing
+                // RUNTIME here would panic and abort the process, so defer the work until the
+                // current handler has returned.
+                unsafe {
+                    PostMessageW(hwnd, WM_APP_DISPLAY_CHANGED, 0, 0);
+                }
+                0
+            }
+            WM_APP_DISPLAY_CHANGED => {
                 // Reapply MHC2 color profile automatically after monitor sleep/wake or HDR toggle
-                RUNTIME.with(|cell| {
-                    if let Some(ref mut rt) = *cell.borrow_mut() {
+                let handled = RUNTIME.with(|cell| {
+                    let Ok(mut borrow) = cell.try_borrow_mut() else { return false };
+                    if let Some(ref mut rt) = *borrow {
                         if rt.cfg.icc.enabled {
                             let _ = apply_mhc2_profiles(&rt.cfg);
                         }
                         rt.detector.reset();
                     }
+                    true
                 });
+                if !handled {
+                    unsafe {
+                        PostMessageW(hwnd, WM_APP_DISPLAY_CHANGED, 0, 0);
+                    }
+                }
                 0
             }
             WM_TRAYICON => {
@@ -327,7 +348,8 @@ pub mod win_tray {
 
     fn handle_main_tick(hwnd: HWND) {
         RUNTIME.with(|cell| {
-            let mut borrow = cell.borrow_mut();
+            // try_borrow_mut: never panic (= abort inside a window procedure) on re-entry
+            let Ok(mut borrow) = cell.try_borrow_mut() else { return };
             let Some(ref mut rt) = *borrow else { return };
 
             tick_stabilizer(&mut rt.stabilizer, &rt.cfg);
@@ -372,7 +394,8 @@ pub mod win_tray {
 
     fn handle_pulse_step(hwnd: HWND) {
         RUNTIME.with(|cell| {
-            let mut borrow = cell.borrow_mut();
+            // try_borrow_mut: never panic (= abort inside a window procedure) on re-entry
+            let Ok(mut borrow) = cell.try_borrow_mut() else { return };
             let Some(ref mut rt) = *borrow else { return };
 
             if rt.pulse_steps_remaining > 0 {
@@ -580,7 +603,7 @@ pub mod win_tray {
             }
 
             RUNTIME.with(|cell| {
-                let mut borrow = cell.borrow_mut();
+                let Ok(mut borrow) = cell.try_borrow_mut() else { return };
                 let Some(ref mut rt) = *borrow else { return };
 
                 match cmd {
