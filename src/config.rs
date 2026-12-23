@@ -27,6 +27,7 @@ impl GuardPreset {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct IccGuardConfig {
     /// Enable Microsoft MHC2 + VCGT ICC Near-Black Crush Guard
     pub enabled: bool,
@@ -54,6 +55,7 @@ pub struct IccGuardConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DitherGuardConfig {
     /// Enable Smart Anti-Blob Temporal Dither overlay on static dark-grey screens
     pub enabled: bool,
@@ -76,6 +78,7 @@ pub struct DitherGuardConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VrrStabilizerConfig {
     /// Enable automatic refresh-rate stabilizer
     pub enabled: bool,
@@ -91,6 +94,7 @@ pub struct VrrStabilizerConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub preset: GuardPreset,
     /// Optional substring filter for target monitor friendly name (empty = all detected monitors / primary OLED)
@@ -103,6 +107,29 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self::from_preset(GuardPreset::WoledBalanced)
+    }
+}
+
+// Missing fields in an older/newer config.toml fall back to the balanced preset's values.
+impl Default for IccGuardConfig {
+    fn default() -> Self {
+        AppConfig::default().icc
+    }
+}
+impl Default for DitherGuardConfig {
+    fn default() -> Self {
+        AppConfig::default().dither
+    }
+}
+impl Default for VrrStabilizerConfig {
+    fn default() -> Self {
+        AppConfig::default().stabilizer
+    }
+}
+
+impl Default for GuardPreset {
+    fn default() -> Self {
+        GuardPreset::WoledBalanced
     }
 }
 
@@ -188,14 +215,72 @@ impl AppConfig {
 
     pub fn load_or_default() -> Self {
         let path = Self::config_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(cfg) = toml::from_str::<Self>(&raw) {
-                return cfg;
+        match fs::read_to_string(&path) {
+            Ok(raw) => match Self::parse(&raw) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    // Never silently wipe the user's settings: keep the broken file next to the new one.
+                    let backup = path.with_extension("toml.bak");
+                    let _ = fs::copy(&path, &backup);
+                    eprintln!(
+                        "OLED Guard: could not read {} ({e}). Saved a copy as {} and started from defaults.",
+                        path.display(),
+                        backup.display()
+                    );
+                    let cfg = Self::default();
+                    let _ = cfg.save();
+                    cfg
+                }
+            },
+            Err(_) => {
+                let cfg = Self::default();
+                let _ = cfg.save();
+                cfg
             }
         }
-        let cfg = Self::default();
-        let _ = cfg.save();
-        cfg
+    }
+
+    /// Parses config text, filling missing fields with defaults and clamping every number to a safe range.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let mut cfg = toml::from_str::<Self>(raw).map_err(|e| e.to_string())?;
+        cfg.validate();
+        Ok(cfg)
+    }
+
+    /// Clamps all numeric settings to the ranges the rest of the app expects.
+    pub fn validate(&mut self) {
+        let i = &mut self.icc;
+        i.sdr_toe_lift = finite_or(i.sdr_toe_lift, 0.013).clamp(0.0, 0.045);
+        i.sdr_toe_knee = finite_or(i.sdr_toe_knee, 0.095).clamp(0.03, 0.30);
+        i.hdr_pq_toe_lift = finite_or(i.hdr_pq_toe_lift, 0.011).clamp(0.0, 0.035);
+        i.hdr_pq_toe_knee = finite_or(i.hdr_pq_toe_knee, 0.150).clamp(0.05, 0.28);
+        i.sdr_white_cap = finite_or(i.sdr_white_cap, 0.99).clamp(0.90, 1.0);
+        i.lut_entries = i.lut_entries.clamp(256, 4096);
+        i.fallback_peak_nits = finite_or(i.fallback_peak_nits, 800.0).clamp(80.0, 10000.0);
+        i.fallback_full_frame_nits = finite_or(i.fallback_full_frame_nits, 200.0).clamp(50.0, 10000.0);
+
+        let d = &mut self.dither;
+        d.amplitude_lsb = d.amplitude_lsb.clamp(1, 4);
+        d.pulse_interval_ms = d.pulse_interval_ms.clamp(1000, 60_000);
+        d.pulse_duration_ms = d.pulse_duration_ms.clamp(90, 2000);
+        d.grey_max_luma = d.grey_max_luma.max(d.grey_min_luma);
+        d.static_grey_ratio_threshold = if d.static_grey_ratio_threshold.is_finite() {
+            d.static_grey_ratio_threshold.clamp(0.10, 0.95)
+        } else {
+            0.22
+        };
+        d.afk_timeout_secs = d.afk_timeout_secs.clamp(10, 3600);
+
+        let s = &mut self.stabilizer;
+        if s.menu_anti_flicker_hz != 0 {
+            s.menu_anti_flicker_hz = s.menu_anti_flicker_hz.clamp(48, 1000);
+        } else {
+            s.menu_anti_flicker_hz = 120;
+        }
+        for exe in &mut s.grey_app_watchlist {
+            *exe = exe.trim().to_lowercase();
+        }
+        s.grey_app_watchlist.retain(|e| !e.is_empty());
     }
 
     pub fn save(&self) -> Result<PathBuf, String> {
@@ -211,5 +296,41 @@ impl AppConfig {
         let serialized =
             toml::to_string_pretty(self).map_err(|e| format!("Failed to serialize config: {e}"))?;
         fs::write(path, serialized).map_err(|e| format!("Failed to write config: {e}"))
+    }
+}
+
+fn finite_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() { v } else { fallback }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_config_keeps_values_and_fills_missing_fields() {
+        let raw = "preset = \"woled-strong\"\n[dither]\nafk_timeout_secs = 300\n";
+        let cfg = AppConfig::parse(raw).expect("older/partial config must load");
+        assert_eq!(cfg.preset, GuardPreset::WoledStrong);
+        assert_eq!(cfg.dither.afk_timeout_secs, 300);
+        // fields that were missing come from the defaults
+        assert_eq!(cfg.dither.pulse_duration_ms, AppConfig::default().dither.pulse_duration_ms);
+        assert!(cfg.icc.enabled);
+    }
+
+    #[test]
+    fn out_of_range_numbers_are_clamped() {
+        let raw = "[dither]\npulse_interval_ms = 0\namplitude_lsb = 9\n[stabilizer]\nmenu_anti_flicker_hz = 5000\n[icc]\nsdr_toe_lift = 0.5\nlut_entries = 2\n";
+        let cfg = AppConfig::parse(raw).unwrap();
+        assert_eq!(cfg.dither.pulse_interval_ms, 1000);
+        assert_eq!(cfg.dither.amplitude_lsb, 4);
+        assert_eq!(cfg.stabilizer.menu_anti_flicker_hz, 1000);
+        assert_eq!(cfg.icc.sdr_toe_lift, 0.045);
+        assert_eq!(cfg.icc.lut_entries, 256);
+    }
+
+    #[test]
+    fn broken_config_is_an_error_not_silently_defaulted() {
+        assert!(AppConfig::parse("preset = [this is not toml").is_err());
     }
 }
