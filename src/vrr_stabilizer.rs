@@ -1,5 +1,28 @@
 use crate::config::VrrStabilizerConfig;
+use crate::icc_mhc2::DetectedDisplay;
 use std::collections::HashMap;
+
+/// What to do for one display on a stabilizer tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HzAction {
+    /// OLED Guard already asked for this rate: leave the display alone, even if the user or
+    /// another tool changed it since (no fighting every second).
+    Nothing,
+    /// The display is already at the wanted rate: just remember that we asked for it.
+    RecordOnly,
+    /// Switch the display to the wanted rate.
+    Switch,
+}
+
+pub fn hz_action(already_requested: Option<u32>, current_hz: u32, desired_hz: u32) -> HzAction {
+    if already_requested == Some(desired_hz) {
+        HzAction::Nothing
+    } else if current_hz == desired_hz {
+        HzAction::RecordOnly
+    } else {
+        HzAction::Switch
+    }
+}
 
 /// Selects the best supported refresh rate matching a requested target Hz
 /// at the display's native resolution.
@@ -32,13 +55,21 @@ pub struct StabilizerState {
     pub auto_watchlist_active: bool,
     /// Original refresh rates recorded per GDI device (`\\.\DISPLAY1` -> `240`)
     pub original_hz_by_device: HashMap<String, u32>,
-    /// Last applied refresh rate per GDI device to avoid redundant mode switches
+    /// Refresh rate OLED Guard last *requested* per GDI device. A rate is only requested once,
+    /// so later manual changes (Windows Settings, other tools) are respected.
     pub applied_hz_by_device: HashMap<String, u32>,
+    /// Display list cached between ticks; cleared on WM_DISPLAYCHANGE or after a switch.
+    pub displays_cache: Option<Vec<DetectedDisplay>>,
     /// Whether the menu cap (manual or watchlist) was active on the previous tick
     pub last_cap_active: bool,
 }
 
 impl StabilizerState {
+    /// Forget the cached display list (call on WM_DISPLAYCHANGE).
+    pub fn invalidate_displays(&mut self) {
+        self.displays_cache = None;
+    }
+
     /// True while the menu anti-flicker cap is wanted (hotkey/tray or watchlist app in front).
     pub fn cap_active(&self) -> bool {
         self.manual_menu_cap_active || self.auto_watchlist_active
@@ -216,7 +247,15 @@ pub mod win_stabilizer {
             return;
         }
 
-        let displays = matching_displays(cfg);
+        // Enumerating every display mode is expensive: reuse the list until the display setup changes.
+        let displays = match &state.displays_cache {
+            Some(d) => d.clone(),
+            None => {
+                let d = matching_displays(cfg);
+                state.displays_cache = Some(d.clone());
+                d
+            }
+        };
         for disp in displays {
             if disp.gdi_device_name.is_empty() {
                 continue;
@@ -231,11 +270,21 @@ pub mod win_stabilizer {
                     .applied_hz_by_device
                     .get(&disp.gdi_device_name)
                     .copied();
-                if already != Some(desired) && disp.current_hz != desired {
-                    if let Ok(actual) = set_display_refresh_rate(&disp.gdi_device_name, desired) {
+                match hz_action(already, disp.current_hz, desired) {
+                    HzAction::Nothing => {}
+                    HzAction::RecordOnly => {
                         state
                             .applied_hz_by_device
-                            .insert(disp.gdi_device_name.clone(), actual);
+                            .insert(disp.gdi_device_name.clone(), desired);
+                    }
+                    HzAction::Switch => {
+                        // Record the request even if the exact rate isn't supported (closest one is
+                        // used) or the switch fails, so it isn't retried every second.
+                        let _ = set_display_refresh_rate(&disp.gdi_device_name, desired);
+                        state
+                            .applied_hz_by_device
+                            .insert(disp.gdi_device_name.clone(), desired);
+                        state.displays_cache = None;
                     }
                 }
             }
@@ -248,6 +297,7 @@ pub mod win_stabilizer {
             let _ = set_display_refresh_rate(gdi, orig_hz);
         }
         state.applied_hz_by_device.clear();
+        state.displays_cache = None;
         state.manual_menu_cap_active = false;
         state.auto_watchlist_active = false;
         state.last_cap_active = false;

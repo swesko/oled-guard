@@ -319,6 +319,7 @@ pub mod win_tray {
                         if rt.cfg.icc.enabled {
                             let _ = apply_mhc2_profiles(&rt.cfg);
                         }
+                        rt.stabilizer.invalidate_displays();
                         rt.detector.reset();
                     }
                     true

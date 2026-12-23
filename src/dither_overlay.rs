@@ -160,7 +160,7 @@ pub mod win_overlay {
     use windows_sys::Win32::Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BLENDFUNCTION, BITMAPINFO, BITMAPINFOHEADER,
         CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
-        DIB_RGB_COLORS, GetDC, GetDIBits, HALFTONE, ReleaseDC, SRCCOPY, SelectObject,
+        DIB_RGB_COLORS, GetDC, GetDIBits, HALFTONE, HBITMAP, ReleaseDC, SRCCOPY, SelectObject,
         SetStretchBltMode, StretchBlt,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -290,6 +290,10 @@ pub mod win_overlay {
         visible: bool,
         cached_amp: u8,
         phase: u8,
+        /// The two checkerboard phases, built once per (width, height, amplitude) instead of
+        /// allocating and filling a full-desktop bitmap on every 45 ms pulse step.
+        phase_bitmaps: [HBITMAP; 2],
+        bitmap_key: (i32, i32, u8),
     }
 
     impl DitherOverlayWindow {
@@ -354,8 +358,85 @@ pub mod win_overlay {
                     visible: false,
                     cached_amp: 0,
                     phase: 0,
+                    phase_bitmaps: [null_mut(), null_mut()],
+                    bitmap_key: (0, 0, 0),
                 })
             }
+        }
+
+        /// Renders one phase of the sub-pixel checkerboard pulse via `UpdateLayeredWindow`.
+        fn free_bitmaps(&mut self) {
+            for b in &mut self.phase_bitmaps {
+                if !b.is_null() {
+                    unsafe { DeleteObject(*b) };
+                    *b = null_mut();
+                }
+            }
+        }
+
+        /// (Re)builds both phase bitmaps when the desktop size or amplitude changed.
+        unsafe fn ensure_bitmaps(&mut self, screen_dc: windows_sys::Win32::Graphics::Gdi::HDC) -> bool {
+            let key = (self.width, self.height, self.cached_amp);
+            if self.bitmap_key == key && self.phase_bitmaps.iter().all(|b| !b.is_null()) {
+                return true;
+            }
+            self.free_bitmaps();
+            self.bitmap_key = (0, 0, 0);
+
+            let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = self.width;
+            bmi.bmiHeader.biHeight = -self.height; // top-down DIB
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            let byte_len = (self.width as usize) * (self.height as usize) * 4;
+            let row_bytes = (self.width as usize) * 4;
+            for phase in 0..2u8 {
+                let mut bits_ptr: *mut core::ffi::c_void = null_mut();
+                let dib = unsafe {
+                    CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, null_mut(), 0)
+                };
+                if dib.is_null() || bits_ptr.is_null() {
+                    if !dib.is_null() {
+                        unsafe { DeleteObject(dib) };
+                    }
+                    self.free_bitmaps();
+                    return false;
+                }
+                let slice = unsafe { std::slice::from_raw_parts_mut(bits_ptr as *mut u8, byte_len) };
+                // Fast row-pair fill: row 0 & row 1 repeat vertically across the entire screen
+                if self.height >= 2 {
+                    fill_checkerboard_premultiplied_bgra(
+                        &mut slice[0..row_bytes * 2],
+                        self.width as usize,
+                        2,
+                        self.cached_amp,
+                        phase,
+                    );
+                    let pair_bytes = row_bytes * 2;
+                    let mut offset = pair_bytes;
+                    while offset + pair_bytes <= byte_len {
+                        slice.copy_within(0..pair_bytes, offset);
+                        offset += pair_bytes;
+                    }
+                    if offset < byte_len {
+                        slice.copy_within(0..row_bytes, offset);
+                    }
+                } else {
+                    fill_checkerboard_premultiplied_bgra(
+                        slice,
+                        self.width as usize,
+                        self.height as usize,
+                        self.cached_amp,
+                        phase,
+                    );
+                }
+                self.phase_bitmaps[phase as usize] = dib;
+            }
+            self.bitmap_key = key;
+            true
         }
 
         /// Renders one phase of the sub-pixel checkerboard pulse via `UpdateLayeredWindow`.
@@ -372,101 +453,51 @@ pub mod win_overlay {
                 if screen_dc.is_null() {
                     return;
                 }
+                if !self.ensure_bitmaps(screen_dc) {
+                    ReleaseDC(null_mut(), screen_dc);
+                    return;
+                }
                 let mem_dc = CreateCompatibleDC(screen_dc);
                 if mem_dc.is_null() {
                     ReleaseDC(null_mut(), screen_dc);
                     return;
                 }
 
-                let mut bmi: BITMAPINFO = std::mem::zeroed();
-                bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-                bmi.bmiHeader.biWidth = self.width;
-                bmi.bmiHeader.biHeight = -self.height; // top-down DIB
-                bmi.bmiHeader.biPlanes = 1;
-                bmi.bmiHeader.biBitCount = 32;
-                bmi.bmiHeader.biCompression = BI_RGB;
+                let old = SelectObject(mem_dc, self.phase_bitmaps[self.phase as usize]);
+                let pt_dst = POINT {
+                    x: self.x,
+                    y: self.y,
+                };
+                let size = SIZE {
+                    cx: self.width,
+                    cy: self.height,
+                };
+                let pt_src = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
 
-                let mut bits_ptr: *mut core::ffi::c_void = null_mut();
-                let dib = CreateDIBSection(
-                    mem_dc,
-                    &bmi,
-                    DIB_RGB_COLORS,
-                    &mut bits_ptr,
-                    null_mut(),
-                    0,
-                );
-
-                if !dib.is_null() && !bits_ptr.is_null() {
-                    let byte_len = (self.width as usize) * (self.height as usize) * 4;
-                    let slice = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, byte_len);
-
-                    // Fast row-pair fill: row 0 & row 1 repeat vertically across the entire screen!
-                    let row_bytes = (self.width as usize) * 4;
-                    if self.height >= 2 {
-                        fill_checkerboard_premultiplied_bgra(
-                            &mut slice[0..row_bytes * 2],
-                            self.width as usize,
-                            2,
-                            self.cached_amp,
-                            self.phase,
-                        );
-                        let pair_bytes = row_bytes * 2;
-                        let mut offset = pair_bytes;
-                        while offset + pair_bytes <= byte_len {
-                            slice.copy_within(0..pair_bytes, offset);
-                            offset += pair_bytes;
-                        }
-                        if offset < byte_len {
-                            slice.copy_within(0..row_bytes, offset);
-                        }
-                    } else {
-                        fill_checkerboard_premultiplied_bgra(
-                            slice,
-                            self.width as usize,
-                            self.height as usize,
-                            self.cached_amp,
-                            self.phase,
-                        );
-                    }
-
-                    let old = SelectObject(mem_dc, dib);
-                    let pt_dst = POINT {
-                        x: self.x,
-                        y: self.y,
-                    };
-                    let size = SIZE {
-                        cx: self.width,
-                        cy: self.height,
-                    };
-                    let pt_src = POINT { x: 0, y: 0 };
-                    let blend = BLENDFUNCTION {
-                        BlendOp: AC_SRC_OVER as u8,
-                        BlendFlags: 0,
-                        SourceConstantAlpha: 255,
-                        AlphaFormat: AC_SRC_ALPHA as u8,
-                    };
-
-                    if !self.visible {
-                        ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                        self.visible = true;
-                    }
-
-                    let _ = UpdateLayeredWindow(
-                        self.hwnd,
-                        screen_dc,
-                        &pt_dst,
-                        &size,
-                        mem_dc,
-                        &pt_src,
-                        0,
-                        &blend,
-                        ULW_ALPHA,
-                    );
-
-                    SelectObject(mem_dc, old);
-                    DeleteObject(dib);
+                if !self.visible {
+                    ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                    self.visible = true;
                 }
 
+                let _ = UpdateLayeredWindow(
+                    self.hwnd,
+                    screen_dc,
+                    &pt_dst,
+                    &size,
+                    mem_dc,
+                    &pt_src,
+                    0,
+                    &blend,
+                    ULW_ALPHA,
+                );
+
+                SelectObject(mem_dc, old);
                 DeleteDC(mem_dc);
                 ReleaseDC(null_mut(), screen_dc);
             }
@@ -485,6 +516,7 @@ pub mod win_overlay {
 
     impl Drop for DitherOverlayWindow {
         fn drop(&mut self) {
+            self.free_bitmaps();
             if !self.hwnd.is_null() {
                 unsafe {
                     ShowWindow(self.hwnd, SW_HIDE);

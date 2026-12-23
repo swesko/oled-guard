@@ -435,6 +435,21 @@ mod tests {
     }
 
     #[test]
+    fn refresh_lock_requests_once_and_respects_manual_changes() {
+        use crate::vrr_stabilizer::{HzAction, hz_action};
+        // first tick: display at 120 Hz, lock wants 240 -> switch
+        assert_eq!(hz_action(None, 120, 240), HzAction::Switch);
+        // display already at max when OLED Guard starts -> just remember it
+        assert_eq!(hz_action(None, 240, 240), HzAction::RecordOnly);
+        // user later picks 120 Hz in Windows Settings -> leave it alone
+        assert_eq!(hz_action(Some(240), 120, 240), HzAction::Nothing);
+        // 120 Hz requested but the closest supported mode was 144 -> don't retry every second
+        assert_eq!(hz_action(Some(120), 144, 120), HzAction::Nothing);
+        // menu cap turns on (new desired rate) -> switch
+        assert_eq!(hz_action(Some(240), 240, 120), HzAction::Switch);
+    }
+
+    #[test]
     fn menu_cap_release_fires_once_when_watchlist_app_leaves() {
         let mut st = StabilizerState::default();
         assert!(!st.take_cap_release(), "nothing to release at start");
