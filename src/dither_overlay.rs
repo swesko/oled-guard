@@ -102,6 +102,18 @@ impl StaticGreyDetector {
     }
 }
 
+/// True when the Windows shell reports that a fullscreen app (a game, video or presentation)
+/// owns the screen: `QUNS_BUSY` (2), `QUNS_RUNNING_D3D_FULL_SCREEN` (3) or
+/// `QUNS_PRESENTATION_MODE` (4).
+///
+/// The anti-blob overlay is a topmost window over the whole desktop. Showing it over a
+/// fullscreen game forces DWM composition, which drops the game out of independent flip:
+/// with G-SYNC set to "fullscreen only" VRR switches off for the pulse and back on after it,
+/// which is exactly the kind of refresh change that causes OLED VRR flicker and stutter.
+pub fn is_fullscreen_notification_state(state: i32) -> bool {
+    matches!(state, 2..=4)
+}
+
 /// Fills a premultiplied BGRA buffer with a sub-pixel checkerboard dither pattern.
 /// Alternating pixels use `(0,0,0, alpha)` and `(alpha,alpha,alpha, alpha)` so net average
 /// luminance shift across any 2x2 pixel quad is strictly 0.000%, while individual sub-pixels
@@ -154,6 +166,7 @@ pub mod win_overlay {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::SystemInformation::GetTickCount;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    use windows_sys::Win32::UI::Shell::SHQueryUserNotificationState;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, RegisterClassW,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
@@ -169,6 +182,14 @@ pub mod win_overlay {
         lparam: LPARAM,
     ) -> LRESULT {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    /// True while a fullscreen game, video or presentation is in front (see
+    /// [`is_fullscreen_notification_state`]). Pulses must be skipped then.
+    pub fn fullscreen_app_in_foreground() -> bool {
+        let mut state = 0i32;
+        let hr = unsafe { SHQueryUserNotificationState(&mut state) };
+        hr >= 0 && is_fullscreen_notification_state(state)
     }
 
     /// Queries seconds elapsed since last user keyboard/mouse input via Win32 `GetLastInputInfo`.

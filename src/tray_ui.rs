@@ -3,7 +3,10 @@ pub mod win_tray {
     use crate::config::{AppConfig, GuardPreset};
     use crate::dither_overlay::{
         SAMPLE_COUNT, StaticGreyDetector,
-        win_overlay::{DitherOverlayWindow, query_user_idle_secs, sample_screen_grid_bgra},
+        win_overlay::{
+            DitherOverlayWindow, fullscreen_app_in_foreground, query_user_idle_secs,
+            sample_screen_grid_bgra,
+        },
     };
     use crate::icc_mhc2::win_provision::{
         apply_mhc2_profiles, matching_displays, remove_mhc2_profiles, to_wide,
@@ -339,6 +342,17 @@ pub mod win_tray {
                 return;
             }
 
+            // Never pulse the topmost overlay over a fullscreen game or video: it would knock the
+            // game out of independent flip / G-SYNC and cause the very flicker we try to avoid.
+            if fullscreen_app_in_foreground() {
+                if let Some(ref mut ov) = rt.overlay {
+                    ov.hide();
+                }
+                rt.pulse_steps_remaining = 0;
+                rt.detector.reset();
+                return;
+            }
+
             let idle_secs = query_user_idle_secs();
             if sample_screen_grid_bgra(&mut rt.sample_buf) {
                 let analysis =
@@ -375,6 +389,9 @@ pub mod win_tray {
             let mut borrow = cell.borrow_mut();
             let Some(ref mut rt) = *borrow else { return };
 
+            if rt.pulse_steps_remaining > 0 && fullscreen_app_in_foreground() {
+                rt.pulse_steps_remaining = 0; // a game went fullscreen mid-pulse
+            }
             if rt.pulse_steps_remaining > 0 {
                 rt.pulse_steps_remaining -= 1;
                 let amp = rt.cfg.dither.amplitude_lsb;

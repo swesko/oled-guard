@@ -391,6 +391,19 @@ mod tests {
     }
 
     #[test]
+    fn anti_blob_skips_fullscreen_shell_states() {
+        use crate::dither_overlay::is_fullscreen_notification_state;
+        // QUNS_NOT_PRESENT=1, QUNS_ACCEPTS_NOTIFICATIONS=5, QUNS_QUIET_TIME=6, QUNS_APP=7: normal desktop
+        for normal in [1, 5, 6, 7] {
+            assert!(!is_fullscreen_notification_state(normal));
+        }
+        // QUNS_BUSY=2 (borderless fullscreen), QUNS_RUNNING_D3D_FULL_SCREEN=3, QUNS_PRESENTATION_MODE=4
+        for fullscreen in [2, 3, 4] {
+            assert!(is_fullscreen_notification_state(fullscreen));
+        }
+    }
+
+    #[test]
     fn checkerboard_dither_has_zero_net_dc_offset_and_alternates_phase() {
         let mut p0 = vec![0u8; 4 * 4 * 4];
         let mut p1 = vec![0u8; 4 * 4 * 4];
