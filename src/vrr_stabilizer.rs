@@ -34,9 +34,26 @@ pub struct StabilizerState {
     pub original_hz_by_device: HashMap<String, u32>,
     /// Last applied refresh rate per GDI device to avoid redundant mode switches
     pub applied_hz_by_device: HashMap<String, u32>,
+    /// Whether the menu cap (manual or watchlist) was active on the previous tick
+    pub last_cap_active: bool,
 }
 
 impl StabilizerState {
+    /// True while the menu anti-flicker cap is wanted (hotkey/tray or watchlist app in front).
+    pub fn cap_active(&self) -> bool {
+        self.manual_menu_cap_active || self.auto_watchlist_active
+    }
+
+    /// Returns true exactly once when the cap switches from active to inactive, so the
+    /// caller can put the original refresh rate back even when nothing else would
+    /// (desktop max-Hz lock off, or the stabilizer disabled).
+    pub fn take_cap_release(&mut self) -> bool {
+        let active = self.cap_active();
+        let released = self.last_cap_active && !active;
+        self.last_cap_active = active;
+        released
+    }
+
     pub fn desired_target_hz(&self, max_hz: u32, cfg: &VrrStabilizerConfig) -> Option<u32> {
         if self.manual_menu_cap_active || self.auto_watchlist_active {
             return Some(cfg.menu_anti_flicker_hz.max(60));
@@ -189,6 +206,12 @@ pub mod win_stabilizer {
             state.auto_watchlist_active = false;
         }
 
+        // Leaving a watchlist app (or turning the cap off) must undo the cap even when
+        // desired_target_hz() would return None below.
+        if state.take_cap_release() {
+            restore_original_refresh_rates(state);
+        }
+
         if !cfg.stabilizer.enabled && !state.manual_menu_cap_active {
             return;
         }
@@ -227,5 +250,6 @@ pub mod win_stabilizer {
         state.applied_hz_by_device.clear();
         state.manual_menu_cap_active = false;
         state.auto_watchlist_active = false;
+        state.last_cap_active = false;
     }
 }
