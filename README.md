@@ -12,7 +12,7 @@ A single-binary, zero-dependency **universal Windows 11 OLED companion** built i
    - Prevents OLED static-logo / `LEA Refresh` dimming masks from accumulating and growing dark blobs around static menus—and **automatically pauses when you go AFK (`90s` default)** so native burn-in protection and screen sleep work normally.
 
 3. **Universal Refresh-Rate & VRR Menu Stabilizer**
-   - Locks desktop and grey-UI apps to your monitor's steady physical max refresh rate (preventing Windows 11 Dynamic Refresh Rate jumps), plus provides an instant global hotkey (**`Ctrl + Alt + Shift + F`**) and optional per-app watchlist to cap refresh rate (e.g. `120 Hz`) in erratic in-game menus where wild `48–240 Hz` VRR swings cause gamma flicker.
+   - Sets your monitor to its maximum refresh rate once at start (and again after the menu cap ends) without overriding later manual changes, plus provides an instant global hotkey (**`Ctrl + Alt + Shift + F`**) and optional per-app watchlist to cap refresh rate (e.g. `120 Hz`) in erratic in-game menus where wild `48–240 Hz` VRR swings cause gamma flicker.
 
 ---
 
