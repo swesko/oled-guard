@@ -404,6 +404,38 @@ mod tests {
     }
 
     #[test]
+    fn profile_names_are_per_monitor_stable_and_prefixed() {
+        use crate::icc_mhc2::{PROFILE_FILE_PREFIX, profile_file_name};
+        let a = profile_file_name(r"\\?\DISPLAY#GSM5BBF#5&abc", false);
+        let b = profile_file_name(r"\\?\DISPLAY#DEL4321#5&def", false);
+        assert_ne!(a, b, "two monitors must not share a profile file");
+        assert_eq!(a, profile_file_name(r"\\?\display#gsm5bbf#5&ABC", false), "stable, case-insensitive");
+        assert!(a.starts_with(PROFILE_FILE_PREFIX) && a.ends_with(".icm") && a.contains("-sdr-"));
+        assert!(profile_file_name("x", true).contains("-hdr-"));
+    }
+
+    #[test]
+    fn pq_knee_values_match_the_documented_nits() {
+        use crate::icc_mhc2::pq_to_nits;
+        assert_eq!(pq_to_nits(0.0), 0.0);
+        assert!((pq_to_nits(1.0) - 10000.0).abs() < 1.0);
+        let knee = pq_to_nits(AppConfig::default().icc.hdr_pq_toe_knee);
+        assert!(knee > 0.7 && knee < 1.4, "PQ 0.15 is about 1 nit, got {knee}");
+        let q = pq_to_nits(0.25);
+        assert!(q > 4.0 && q < 6.0, "PQ 0.25 is about 5 nits, got {q}");
+    }
+
+    #[test]
+    fn icc_header_date_conversion() {
+        use crate::icc_mhc2::utc_from_unix;
+        assert_eq!(utc_from_unix(0), (1970, 1, 1, 0, 0, 0));
+        // 2026-12-23 16:30:05 UTC
+        assert_eq!(utc_from_unix(1_798_043_405), (2026, 12, 23, 16, 30, 5));
+        // leap day
+        assert_eq!(utc_from_unix(951_782_400), (2000, 2, 29, 0, 0, 0));
+    }
+
+    #[test]
     fn checkerboard_dither_has_zero_net_dc_offset_and_alternates_phase() {
         let mut p0 = vec![0u8; 4 * 4 * 4];
         let mut p1 = vec![0u8; 4 * 4 * 4];

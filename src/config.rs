@@ -42,7 +42,7 @@ pub struct IccGuardConfig {
     pub sdr_toe_knee: f64,
     /// Near-black toe lift in PQ wire space for HDR mode [0.000..0.035].
     pub hdr_pq_toe_lift: f64,
-    /// PQ code value (~0.15 = ~5.5 nits) where HDR toe lift smoothly rejoins exact 1:1 PQ output.
+    /// PQ code value where the HDR toe lift smoothly rejoins exact 1:1 PQ output (0.15 = ~1 nit, 0.25 = ~5 nits).
     pub hdr_pq_toe_knee: f64,
     /// Subtle sustained full-white cap [0.92..1.00] in SDR to reduce aggressive ABL brightness dips.
     pub sdr_white_cap: f64,

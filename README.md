@@ -4,7 +4,7 @@ A single-binary, zero-dependency **universal Windows 11 OLED companion** built i
 
 1. **Near-Black Crush Guard (Microsoft `MHC2` + `vcgt` ICC v4 Pipeline — SDR & HDR)**
    - Uses Windows 10/11's GPU-accelerated **Microsoft Hardware Calibration (`MHC2`)** pipeline (`ColorProfileAddDisplayAssociation` per-user scope—no Administrator prompt or monitor firmware flashing required).
-   - Preserves **`RGB(0, 0, 0)` at exact `0.0` nits** (true pixel-off OLED black), while smoothly lifting near-black greys (`~1%–8%` dark grey in SDR and `0.005–5 nits` in `ST.2084` PQ HDR) above the OLED TCON's black-crush cliff so static dimming never collapses dark-grey menus into a spreading pitch-black blob.
+   - Preserves **`RGB(0, 0, 0)` at exact `0.0` nits** (true pixel-off OLED black), while smoothly lifting near-black greys (`~1%–8%` dark grey in SDR and below `~1 nit` in `ST.2084` PQ HDR with the default knee) above the OLED TCON's black-crush cliff so static dimming never collapses dark-grey menus into a spreading pitch-black blob.
    - Leaves HDR highlights above the dark-grey toe **100% bit-for-bit untouched** and automatically reapplies on monitor sleep/wake or HDR toggles (`WM_DISPLAYCHANGE`).
 
 2. **Smart Anti-Blob Temporal Dither Overlay (In-Game Menus & Grey Desktop Apps)**
